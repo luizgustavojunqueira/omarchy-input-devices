@@ -15,8 +15,8 @@ import "Model.js" as Model
 // back to it.
 Panel {
   id: root
-  moduleName: "luizg.input-manager"
-  ipcTarget: "luizg.input-manager"
+  moduleName: "io.github.luizgustavojunqueira.input-devices"
+  ipcTarget: "io.github.luizgustavojunqueira.input-devices"
 
   property var devices: []
   property string errorText: ""

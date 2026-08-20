@@ -1,10 +1,11 @@
 {
   "schemaVersion": 1,
-  "id": "luizg.input-manager",
+  "id": "io.github.luizgustavojunqueira.input-devices",
   "name": "Input Devices",
   "version": "1.0.0",
-  "author": "luizg",
-  "description": "List every keyboard, touchpad, and mouse Hyprland sees \u2014 built-in, USB, or Bluetooth \u2014 and switch each one on or off",
+  "author": "Luiz Gustavo Junqueira",
+  "license": "MIT",
+  "description": "Switch any keyboard, touchpad or mouse off and back on — built-in, USB or Bluetooth — without unplugging anything",
   "kinds": [
     "bar-widget"
   ],

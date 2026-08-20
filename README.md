@@ -5,6 +5,8 @@ has bound — keyboards, touchpads, mice, tablets, touchscreens, whether they ca
 in over USB, Bluetooth, I2C or the laptop's PS/2 port — and puts a switch on
 each one.
 
+![The Input Devices panel](preview.png)
+
 The bar button shows a count when anything is switched off.
 
 ```
@@ -104,13 +106,25 @@ your session does not exist there.
 ## Install
 
 ```bash
-./install.sh
+omarchy plugin add https://github.com/luizgustavojunqueira/omarchy-input-devices.git --enable
 ```
 
-That symlinks this directory into `~/.config/omarchy/plugins/luizg.input-manager`
-and enables the widget. It touches no Hyprland config.
+It touches no Hyprland config. Move it around the bar with:
 
-Move it around the bar with `omarchy bar move luizg.input-manager --section right`.
+```bash
+omarchy bar move io.github.luizgustavojunqueira.input-devices --section right
+```
+
+Right-clicking the bar button toggles the system-and-virtual group.
+
+### Requirements
+
+Your user must be in the `input` group — that is what grants read/write on
+`/dev/input/event*`, and it is the only privilege this plugin needs:
+
+```bash
+groups | grep -q input || sudo usermod -aG input "$USER"   # then log out and back in
+```
 
 ## CLI
 
@@ -128,11 +142,14 @@ bin/omarchy-input-devices reset   # release every grab and forget the state
 
 ## Hacking
 
-The shell reloads plugin code when a file under `~/.config/omarchy/plugins/`
-changes — but its `inotifywait` watch does **not** follow the symlink into this
-directory. After editing, reload by hand:
+`omarchy plugin add` clones into `~/.config/omarchy/plugins/<id>/`, and the
+validator refuses symlinks anywhere inside a plugin folder — so a working copy
+cannot simply be linked in. `./dev-install.sh` clones this repo into place and
+enables it; re-run it after editing.
 
 ```bash
+omarchy plugin validate .    # the same check `plugin add` runs
+./dev-install.sh
 omarchy-shell shell rescanPlugins
 ```
 
@@ -146,14 +163,22 @@ manifest.json               plugin id, kind, bar widget metadata
 Panel.qml                   bar button + popout, all rendering
 Model.js                    grouping, naming, icons — pure functions
 bin/omarchy-input-devices   enumeration, the guard, and the evdev grabs
+preview.png                 marketplace listing image
 ```
 
 ## Uninstall
 
 ```bash
-bin/omarchy-input-devices reset
-omarchy plugin disable luizg.input-manager
-rm ~/.config/omarchy/plugins/luizg.input-manager
+omarchy plugin remove io.github.luizgustavojunqueira.input-devices
 ```
 
-Nothing else to undo — no config file was ever touched.
+Every grab dies with the session, and no config file was ever touched, so
+there is nothing else to undo. To drop the grabs without uninstalling:
+
+```bash
+bin/omarchy-input-devices reset
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
