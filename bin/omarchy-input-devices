@@ -1,0 +1,552 @@
+#!/usr/bin/env python3
+"""List input devices and switch each one on or off, reversibly.
+
+The obvious mechanism -- Hyprland's `device { enabled = false }` -- is a trap.
+Hyprland destroys the device, and reloading the config does not bring it back:
+only a real hotplug does. A USB mouse needs its dongle replugged, a touchpad
+needs its Fn key, and a PS/2 laptop keyboard needs a driver rebind as root.
+That is a one-way door wearing the costume of a switch.
+
+So this takes the device away at the kernel instead. A holder process opens the
+evdev node and calls EVIOCGRAB, which routes the device's events exclusively to
+that process -- Hyprland stops seeing them. Kill the holder and the device is
+back instantly. Nothing is written to any config, nothing is reloaded, and
+nothing survives a kill -9.
+
+A holder follows its device by id rather than by descriptor, because event
+numbers are handed out fresh on every replug: unplug a switched-off mouse and
+plug it back in and it returns on a different node, which a holder pinned to the
+old one would leave ungrabbed and working while the panel still said "off".
+
+  state   ~/.local/state/omarchy-input-devices/state.json   (what should be off)
+  grabs   ~/.local/state/omarchy-input-devices/grabs/*.pid  (what is off now)
+
+Grabbing needs read/write on /dev/input/event*, which the `input` group has.
+No root anywhere.
+
+The unit of control is the kernel device, not the Hyprland device: one evdev
+node can back both a keyboard and a pointer (Logitech gaming mice do exactly
+this), and taking the node away takes both. Rows say so rather than pretending
+the halves are separable.
+"""
+
+import errno
+import fcntl
+import json
+import os
+import re
+import select
+import signal
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+STATE_DIR = os.path.join(
+    os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local/state")),
+    "omarchy-input-devices",
+)
+STATE_FILE = os.path.join(STATE_DIR, "state.json")
+GRAB_DIR = os.path.join(STATE_DIR, "grabs")
+
+# _IOW('E', 0x90, int) -- linux/input.h
+EVIOCGRAB = 0x40044590
+
+# Marker in the holder's argv so a recycled PID can never be mistaken for a
+# live grab.
+HOLD_MARKER = "--omarchy-input-hold"
+
+BUS_NAMES = {
+    0x03: ("usb", "USB"),
+    0x05: ("bluetooth", "Bluetooth"),
+    0x06: ("virtual", "Virtual"),
+    0x10: ("system", "ISA"),
+    0x11: ("internal", "Built-in (PS/2)"),
+    0x18: ("internal", "Built-in (I2C)"),
+    0x19: ("system", "System"),
+    0x1C: ("internal", "Built-in (SPI)"),
+    0x1D: ("internal", "Built-in (RMI)"),
+}
+
+# Key-bitmap size above which a device is something a human can type on. Used
+# by the guard only, and deliberately conservative: gaming mice clear this bar
+# on their pointer endpoint, which is why the guard also requires that Hyprland
+# bound the node as a keyboard.
+TYPING_KEY_BITS = 60
+
+
+def loose(name):
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+
+
+# ------------------------------------------------------------------ discovery
+
+
+def read_proc_devices():
+    """Parse /proc/bus/input/devices into one record per kernel device."""
+    try:
+        with open("/proc/bus/input/devices") as handle:
+            raw = handle.read()
+    except OSError:
+        return []
+
+    out = []
+    seen_ids = {}
+    for block in raw.split("\n\n"):
+        name = re.search(r'N: Name="(.*)"', block)
+        handlers = re.search(r"H: Handlers=(.*)", block)
+        if not name or not handlers:
+            continue
+        event = re.search(r"\bevent(\d+)\b", handlers.group(1))
+        if not event:
+            continue
+
+        bus = re.search(r"I: Bus=([0-9a-fA-F]{4})", block)
+        bus_code = int(bus.group(1), 16) if bus else 0
+        slug, label = BUS_NAMES.get(bus_code, ("unknown", "Unknown"))
+
+        keys = re.search(r"B: KEY=(.*)", block)
+        key_bits = 0
+        if keys:
+            key_bits = sum(bin(int(w, 16)).count("1") for w in keys.group(1).split())
+
+        label_name = name.group(1).strip()
+        # Event numbers are reassigned on every replug, so they cannot be the
+        # identity. The name can repeat (two power buttons), so disambiguate by
+        # order of appearance, which is stable for a given machine.
+        base = loose(label_name)
+        seen_ids[base] = seen_ids.get(base, 0) + 1
+        device_id = base if seen_ids[base] == 1 else "%s-%d" % (base, seen_ids[base])
+
+        out.append(
+            {
+                "id": device_id,
+                "label": label_name,
+                "event": "event" + event.group(1),
+                "node": "/dev/input/event" + event.group(1),
+                "bus": slug,
+                "busLabel": label,
+                "typing": key_bits >= TYPING_KEY_BITS,
+                "hasPointer": bool(re.search(r"\bmouse\d+\b", handlers.group(1))),
+            }
+        )
+    return out
+
+
+def hyprctl_devices():
+    """Which kernel devices Hyprland actually bound, and as what."""
+    try:
+        raw = subprocess.run(
+            ["hyprctl", "devices", "-j"], capture_output=True, text=True, check=True
+        ).stdout
+        data = json.loads(raw)
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        return {}
+
+    roles = {}
+    sections = (("keyboards", "keyboard"), ("mice", "pointer"), ("touch", "pointer"), ("tablets", "pointer"))
+    for section, role in sections:
+        for entry in data.get(section) or []:
+            name = entry.get("name") or ""
+            if not name:
+                continue
+            # Hyprland appends -1, -2 to duplicate names; strip that to get
+            # back to the kernel device's own name.
+            key = loose(re.sub(r"-\d+$", "", name))
+            bucket = roles.setdefault(key, {"roles": set(), "names": []})
+            bucket["roles"].add(role)
+            bucket["names"].append(name)
+            if "touchpad" in name.lower() or "trackpad" in name.lower():
+                bucket["roles"].add("touchpad")
+    return roles
+
+
+def kind_of(device, roles):
+    if "keyboard" in roles and "pointer" in roles:
+        return "combo"
+    if "touchpad" in roles:
+        return "touchpad"
+    if "pointer" in roles:
+        return "mouse"
+    if "keyboard" in roles:
+        return "keyboard"
+    return "unknown"
+
+
+def collect():
+    """Every device Hyprland bound, with its current on/off state."""
+    hypr = hyprctl_devices()
+    grabbed = live_grabs()
+    wanted = set(load_state()["disabled"])
+
+    devices = []
+    for device in read_proc_devices():
+        entry = hypr.get(loose(device["label"]))
+        if entry is None:
+            # Audio jacks, PC speaker, anything Hyprland never bound. Not ours
+            # to switch.
+            continue
+        roles = entry["roles"]
+        system = device["bus"] in ("system", "virtual", "unknown")
+        devices.append(
+            dict(
+                device,
+                kind=kind_of(device, roles),
+                roles=sorted(roles),
+                hyprNames=entry["names"],
+                enabled=device["id"] not in grabbed,
+                pending=(device["id"] in wanted) != (device["id"] in grabbed),
+                system=system,
+                isKeyboard="keyboard" in roles and device["typing"] and not system,
+                isPointer="pointer" in roles and not system,
+            )
+        )
+
+    devices.sort(key=lambda d: (d["system"], KIND_ORDER.get(d["kind"], 9), d["label"].lower()))
+    annotate_guard(devices)
+    return devices
+
+
+KIND_ORDER = {"keyboard": 0, "combo": 1, "touchpad": 2, "mouse": 3, "unknown": 9}
+
+
+def annotate_guard(devices):
+    """Mark rows the guard will refuse, so the panel can grey them out."""
+    for device in devices:
+        device["blocks"] = guard_violation(devices, device["id"]) if device["enabled"] else ""
+
+
+def guard_violation(devices, disable_id):
+    """Return why disabling `disable_id` is refused, or "" if it is fine.
+
+    Both rules are checked against the state the system would actually be in
+    afterwards, which matters for combo devices: a gaming mouse counts as both
+    a keyboard and a pointer, so switching it off can break either rule.
+    """
+    keyboards = 0
+    pointers = 0
+    for device in devices:
+        if device["id"] == disable_id or not device["enabled"]:
+            continue
+        if device["isKeyboard"]:
+            keyboards += 1
+        if device["isPointer"]:
+            pointers += 1
+
+    target = next((d for d in devices if d["id"] == disable_id), None)
+    if target is None:
+        return ""
+    if target["isKeyboard"] and keyboards == 0:
+        return "This is the only keyboard left"
+    if target["isPointer"] and pointers == 0:
+        return "This is the only mouse or touchpad left"
+    return ""
+
+
+# ---------------------------------------------------------------------- state
+
+
+def load_state():
+    try:
+        with open(STATE_FILE) as handle:
+            state = json.load(handle)
+    except (OSError, ValueError):
+        state = {}
+    disabled = state.get("disabled")
+    return {"disabled": [str(n) for n in disabled] if isinstance(disabled, list) else []}
+
+
+def save_state(disabled):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as handle:
+        json.dump({"disabled": sorted(disabled)}, handle, indent=2)
+        handle.write("\n")
+    os.replace(tmp, STATE_FILE)
+
+
+# ----------------------------------------------------------------- the grabs
+
+
+def pid_file(device_id):
+    return os.path.join(GRAB_DIR, device_id.replace("/", "_") + ".pid")
+
+
+def holder_alive(pid):
+    """True only for a live process that is one of our holders."""
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as handle:
+            return HOLD_MARKER.encode() in handle.read()
+    except OSError:
+        return False
+
+
+def live_grabs():
+    """device_id -> pid, for grabs that are actually held right now."""
+    out = {}
+    try:
+        names = os.listdir(GRAB_DIR)
+    except OSError:
+        return out
+    for name in names:
+        if not name.endswith(".pid"):
+            continue
+        path = os.path.join(GRAB_DIR, name)
+        try:
+            with open(path) as handle:
+                pid = int(handle.read().strip())
+        except (OSError, ValueError):
+            os.unlink(path)
+            continue
+        if holder_alive(pid):
+            out[name[: -len(".pid")]] = pid
+        else:
+            # Holder died -- the device came back on its own. Clean up so the
+            # panel does not report a switch that nothing is enforcing.
+            os.unlink(path)
+    return out
+
+
+def start_grab(device):
+    """Spawn a holder for one device. Returns an error string, or None."""
+    os.makedirs(GRAB_DIR, exist_ok=True)
+    proc = subprocess.Popen(
+        [sys.executable, os.path.abspath(__file__), "_hold", device["id"], HOLD_MARKER],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        text=True,
+    )
+    # The holder prints one line once the ioctl has actually succeeded, so a
+    # failure surfaces here instead of as a switch that silently does nothing.
+    ready = proc.stdout.readline().strip()
+    if ready != "grabbed":
+        proc.kill()
+        return "could not take over %s (%s)" % (device["label"], ready or "no response")
+    with open(pid_file(device["id"]), "w") as handle:
+        handle.write(str(proc.pid))
+    return None
+
+
+def stop_grab(device_id):
+    grabs = live_grabs()
+    pid = grabs.get(device_id)
+    if pid is None:
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+    # Releasing the grab is immediate, but wait for the process to actually go
+    # so `list` right after `set` reports the truth.
+    for _ in range(50):
+        if not holder_alive(pid):
+            break
+        time.sleep(0.02)
+    path = pid_file(device_id)
+    if os.path.exists(path):
+        os.unlink(path)
+
+
+# ----------------------------------------------------------------- the holder
+
+
+def resolve_node(device_id):
+    """Current /dev/input/eventN for a device id, or None if it is unplugged."""
+    for device in read_proc_devices():
+        if device["id"] == device_id:
+            return device["node"]
+    return None
+
+
+def grab_node(node):
+    """Open and grab `node`. Returns (fd, None) or (None, reason)."""
+    try:
+        fd = os.open(node, os.O_RDWR | os.O_NONBLOCK)
+    except OSError as error:
+        return None, "open failed: " + error.strerror
+    try:
+        fcntl.ioctl(fd, EVIOCGRAB, 1)
+    except OSError as error:
+        os.close(fd)
+        if error.errno == errno.EBUSY:
+            return None, "device already grabbed by another process"
+        return None, "grab failed: " + error.strerror
+    return fd, None
+
+
+def drain_until_gone(fd):
+    """Swallow this device's events until it is unplugged.
+
+    Reading matters for its own sake: a grabbed device whose events nobody
+    collects just fills its kernel buffer. It also doubles as the unplug
+    detector -- a removed evdev node reports POLLERR and reads ENODEV.
+    """
+    poller = select.poll()
+    poller.register(fd, select.POLLIN | select.POLLERR | select.POLLHUP)
+    while True:
+        for _, event in poller.poll():
+            if event & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+                return
+        try:
+            while os.read(fd, 4096):
+                pass
+        except BlockingIOError:
+            continue
+        except OSError:
+            return
+
+
+def hold(device_id):
+    """Keep `device_id` grabbed until killed, across unplugs. Never returns.
+
+    Following the device rather than one file descriptor is the whole point.
+    Event numbers are handed out fresh on every replug, so a holder pinned to
+    /dev/input/event6 keeps a dead descriptor while the device comes back on
+    event17 ungrabbed -- switched off in the panel, working on the desk. The
+    id survives the round trip, so re-resolve and re-grab instead.
+    """
+    # Dying is the release: the kernel drops the grab with the descriptor, so
+    # SIGTERM must not run cleanup that could fail and strand it.
+    signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+
+    announced = False
+    while True:
+        node = resolve_node(device_id)
+        if node is not None:
+            fd, reason = grab_node(node)
+            if fd is not None:
+                if not announced:
+                    print("grabbed", flush=True)
+                    announced = True
+                drain_until_gone(fd)
+                os.close(fd)
+                continue
+            if not announced:
+                # The first attempt is the one `set` is waiting on; a failure
+                # there has to be reported rather than retried forever.
+                print(reason, flush=True)
+                return 1
+        elif not announced:
+            print("device not found: " + device_id, flush=True)
+            return 1
+        # Unplugged, or briefly busy mid-replug. Wait for it to come back.
+        time.sleep(1)
+
+
+# -------------------------------------------------------------------- commands
+
+
+def cmd_list(_args):
+    print(json.dumps({"devices": public(collect())}, indent=2))
+    return 0
+
+
+def public(devices):
+    """Drop internals the panel has no business rendering."""
+    return [{k: v for k, v in d.items() if k not in ("node", "roles")} for d in devices]
+
+
+def cmd_set(args):
+    if len(args) < 2:
+        return fail("usage: omarchy-input-devices set <device-id> on|off [--force]")
+    device_id, value = args[0], args[1].lower()
+    force = "--force" in args[2:]
+    if value not in ("on", "off"):
+        return fail("second argument must be on or off")
+    enable = value == "on"
+
+    devices = collect()
+    target = next((d for d in devices if d["id"] == device_id), None)
+    if target is None:
+        return fail("unknown device: " + device_id)
+
+    if not enable and not force:
+        violation = guard_violation(devices, device_id)
+        if violation:
+            return fail(
+                violation.lower().replace("this is the", "refusing: this is the")
+                + "; connect another one first, or pass --force",
+                code="last-of-kind",
+            )
+
+    disabled = set(load_state()["disabled"])
+    if enable:
+        disabled.discard(device_id)
+        stop_grab(device_id)
+    else:
+        disabled.add(device_id)
+        error = start_grab(target)
+        if error:
+            return fail(error)
+    save_state(disabled)
+
+    print(json.dumps({"ok": True, "devices": public(collect())}, indent=2))
+    return 0
+
+
+def cmd_sync(_args):
+    """Make reality match state: grabs die with their process, so a fresh login
+    starts with everything enabled and has to re-apply what was switched off.
+
+    The guard runs again here. Unplugging the external keyboard and logging back
+    in must not re-grab the built-in one and leave the desktop with nothing.
+    """
+    wanted = set(load_state()["disabled"])
+    devices = collect()
+    known = {d["id"] for d in devices}
+    skipped = []
+
+    for device_id in sorted(wanted):
+        if device_id not in known:
+            continue
+        target = next(d for d in devices if d["id"] == device_id)
+        if not target["enabled"]:
+            continue
+        violation = guard_violation(devices, device_id)
+        if violation:
+            skipped.append({"id": device_id, "reason": violation})
+            continue
+        if start_grab(target) is None:
+            devices = collect()
+
+    for device_id in set(live_grabs()) - wanted:
+        stop_grab(device_id)
+
+    print(json.dumps({"ok": True, "skipped": skipped, "devices": public(collect())}, indent=2))
+    return 0
+
+
+def cmd_reset(_args):
+    """Release every grab and forget the state. The panic button."""
+    for device_id in list(live_grabs()):
+        stop_grab(device_id)
+    save_state([])
+    print(json.dumps({"ok": True, "devices": public(collect())}, indent=2))
+    return 0
+
+
+def fail(message, code="error"):
+    print(json.dumps({"ok": False, "error": message, "code": code, "devices": public(collect())}, indent=2))
+    return 1
+
+
+COMMANDS = {"list": cmd_list, "set": cmd_set, "sync": cmd_sync, "reset": cmd_reset}
+
+
+def main(argv):
+    if argv and argv[0] == "_hold":
+        return hold(argv[1])
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        print("\ncommands: " + ", ".join(sorted(COMMANDS)))
+        return 0
+    handler = COMMANDS.get(argv[0])
+    if handler is None:
+        return fail("unknown command: " + argv[0])
+    return handler(argv[1:])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
