@@ -66,6 +66,52 @@ on by default:
   logging back in cannot re-grab the built-in one and leave you with nothing.
 - **off** — the panel runs `reset` instead, and every session starts clean.
 
+## What this can see
+
+An exclusive grab means exactly what it says: while a device is switched off,
+its events go to the holder process and nowhere else. For a keyboard, that is
+every keystroke. It is worth being plain about that, because it is the reason
+the switch works at all — Hyprland stops seeing the device precisely because
+something else is receiving it.
+
+What the holder does with those events is read them and drop them:
+
+```python
+try:
+    while os.read(fd, 4096):
+        pass
+except BlockingIOError:
+    continue
+```
+
+That is the whole of it — `drain_until_gone()` in
+[`bin/omarchy-input-devices`](bin/omarchy-input-devices). The bytes are never
+decoded into key codes, never buffered, never written anywhere, never sent
+anywhere. Reading is not optional: a grabbed device whose events nobody collects
+just fills its kernel buffer, and the same read doubles as the unplug detector.
+
+The rest of the surface, so you can check it rather than take my word:
+
+- **A device that is switched on is not opened at all.** No holder exists for it,
+  so there is no descriptor and nothing to read. Grabs exist only for devices you
+  explicitly switched off, one process each, visible in `ps` and listed in
+  `~/.local/state/omarchy-input-devices/grabs/`.
+- **No network, ever.** The helper shells out to `hyprctl` and reads
+  `/proc/bus/input/devices`. There is no socket anywhere in it.
+- **No root, and no new privilege.** Grabbing needs the `input` group, which you
+  already have if this works. That membership by itself lets *any* process
+  running as you read *every* input device — this plugin does not widen that, it
+  just uses it.
+- **Kill it and it stops.** `omarchy-input-devices reset`, `pkill -f
+  omarchy-input-hold`, or logging out all end every grab immediately.
+
+The honest caveat: like every Omarchy plugin, the QML half runs unsandboxed
+inside your long-lived `omarchy-shell` process. That is a property of the plugin
+system, not of this plugin, and it is the reason the registry tells you to read
+what you install. This one is a little over a thousand lines across three files,
+but the part that ever touches your keystrokes is the twenty in
+`drain_until_gone` — everything else enumerates devices or draws the panel.
+
 ## One kernel device, two roles
 
 The unit of control is the kernel device, not the Hyprland device. A Logitech
